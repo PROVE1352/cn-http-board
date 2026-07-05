@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>게시판 (소켓 HTTP 서버)</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #222; }
+  h1 { font-size: 20px; }
+  fieldset { border: 1px solid #ddd; border-radius: 8px; margin-bottom: 16px; padding: 12px 16px; }
+  legend { font-weight: 600; padding: 0 6px; }
+  input, textarea { width: 100%; box-sizing: border-box; padding: 8px; margin: 4px 0; border: 1px solid #ccc; border-radius: 6px; font: inherit; }
+  button { padding: 7px 14px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; font: inherit; }
+  button.sm { padding: 3px 9px; font-size: 12px; background: #888; }
+  button.danger { background: #dc2626; }
+  .post { border: 1px solid #eee; border-radius: 8px; padding: 10px 14px; margin: 8px 0; }
+  .post h3 { margin: 0 0 4px; font-size: 16px; }
+  .meta { color: #888; font-size: 12px; }
+  #who { font-size: 13px; color: #16a34a; }
+  #msg { font-size: 13px; color: #dc2626; min-height: 18px; }
+</style>
+</head>
+<body>
+<h1>📋 게시판 <span style="font-size:13px;color:#888">— TCP 소켓 HTTP 서버</span></h1>
+
+<fieldset>
+  <legend>계정</legend>
+  <input id="username" placeholder="아이디 (예: alice)" value="alice">
+  <input id="password" type="password" placeholder="비번 (예: 1234)" value="1234">
+  <button onclick="login()">로그인 (POST)</button>
+  <button class="sm" onclick="signup()">회원가입 (POST)</button>
+  <button class="sm" onclick="logout()">로그아웃</button>
+  <button class="sm danger" onclick="withdraw()">탈퇴 (DELETE)</button>
+  <span id="who"></span>
+</fieldset>
+
+<fieldset>
+  <legend id="formLegend">새 글 작성</legend>
+  <input id="title" placeholder="제목">
+  <textarea id="content" rows="3" placeholder="내용"></textarea>
+  <button id="submitBtn" onclick="submitPost()">등록 (POST)</button>
+  <button class="sm" id="cancelBtn" onclick="cancelEdit()" style="display:none">취소</button>
+</fieldset>
+
+<div id="msg"></div>
+<button class="sm" onclick="loadPosts()">목록 새로고침 (GET)</button>
+<div id="list"></div>
+
+<script>
+// 쿠키 방식: 토큰을 JS가 직접 안 들고 다님.
+// 같은 출처(8080)라 fetch에 credentials:'same-origin' 만 주면 브라우저가 쿠키를 자동 첨부.
+const $ = (id) => document.getElementById(id);
+const msg = (t, ok) => { const m = $("msg"); m.textContent = t; m.style.color = ok ? "#16a34a" : "#dc2626"; };
+const opt = (o = {}) => ({ credentials: "same-origin", ...o });   // 모든 fetch에 쿠키 동봉
+
+function showWho() {
+  // sid 쿠키는 HttpOnly라 JS가 못 읽음 → 표시용 이름만 localStorage에 둠(인증과 무관)
+  const u = localStorage.getItem("user") || "";
+  $("who").textContent = u ? `로그인됨: ${u}` : "";
+}
+
+// POST /login  → 200 {user} + Set-Cookie / 401
+async function login() {
+  const u = $("username").value, p = $("password").value;
+  const res = await fetch("/login", opt({ method: "POST", body: `username=${u}&password=${p}` }));
+  if (res.status === 200) {            // 응답의 Set-Cookie 는 브라우저가 알아서 저장
+    localStorage.setItem("user", u);   // 화면 표시용 이름만 기억
+    showWho(); msg(`로그인 성공 (${res.status})`, true);
+  } else {
+    msg(`로그인 실패 (${res.status})`, false);
+  }
+}
+
+// POST /signup → 201 가입 / 409 중복 / 400 빈값
+async function signup() {
+  const u = $("username").value, p = $("password").value;
+  const res = await fetch("/signup", opt({ method: "POST", body: `username=${u}&password=${p}` }));
+  if (res.status === 201) { msg(`가입 완료 (${res.status}) — 이제 로그인하세요`, true); }
+  else if (res.status === 409) { msg("이미 있는 아이디입니다 (409)", false); }
+  else { msg(`가입 실패 (${res.status})`, false); }
+}
+
+// DELETE /account → 본인 계정 삭제 (로그인 필요) → 200 / 401
+async function withdraw() {
+  if (!confirm("정말 탈퇴할까요? 계정이 삭제됩니다.")) return;
+  const res = await fetch("/account", opt({ method: "DELETE" }));
+  if (res.status === 200) { localStorage.removeItem("user"); showWho(); msg(`탈퇴 완료 (${res.status})`, true); }
+  else if (res.status === 401) { msg("로그인이 필요합니다 (401)", false); }
+  else { msg(`탈퇴 실패 (${res.status})`, false); }
+}
+
+// POST /logout → 세션 삭제 + 쿠키 만료
+async function logout() {
+  await fetch("/logout", opt({ method: "POST" }));
+  localStorage.removeItem("user");
+  showWho(); msg("로그아웃됨", true);
+}
+
+// GET /posts → 200 [ {...} ]
+async function loadPosts() {
+  const res = await fetch("/posts", opt());
+  const list = $("list"); list.innerHTML = "";
+  if (res.status !== 200) { msg(`목록 조회 실패 (${res.status})`, false); return; }
+  const posts = await res.json();
+  window._posts = posts;              // 수정 시 폼에 채울 원본 보관
+  if (!posts.length) { list.innerHTML = "<p class='meta'>글이 없습니다.</p>"; return; }
+  for (const p of posts) {
+    const div = document.createElement("div");
+    div.className = "post";
+    div.innerHTML = `<h3>#${p.id} ${escapeHtml(p.title)}</h3>
+      <div>${escapeHtml(p.content || "")}</div>
+      <div class="meta">by ${escapeHtml(p.author)} · ${p.created_at || ""}</div>
+      <button class="sm" onclick="startEdit(${p.id})">수정 (PUT)</button>
+      <button class="sm danger" onclick="removePost(${p.id})">삭제 (DELETE)</button>`;
+    list.appendChild(div);
+  }
+}
+
+// 등록/수정 겸용: editingId 없으면 POST(작성), 있으면 PUT(수정)
+let editingId = null;
+async function submitPost() {
+  const t = $("title").value, c = $("content").value;
+  if (editingId === null) {                     // ── 작성 (POST) ──
+    const res = await fetch("/posts", opt({ method: "POST", body: `title=${t}&content=${c}` }));
+    if (res.status === 201) { msg(`작성 완료 (${res.status})`, true); resetForm(); loadPosts(); }
+    else if (res.status === 401) { msg("로그인이 필요합니다 (401)", false); }
+    else { msg(`작성 실패 (${res.status})`, false); }
+  } else {                                        // ── 수정 (PUT) ──
+    const res = await fetch("/posts/" + editingId, opt({ method: "PUT", body: `title=${t}&content=${c}` }));
+    if (res.status === 200) { msg(`수정 완료 (${res.status})`, true); resetForm(); loadPosts(); }
+    else if (res.status === 401) { msg("로그인이 필요합니다 (401)", false); }
+    else if (res.status === 403) { msg("내 글만 수정할 수 있습니다 (403)", false); }
+    else if (res.status === 404) { msg("글을 찾을 수 없습니다 (404)", false); }
+    else { msg(`수정 실패 (${res.status})`, false); }
+  }
+}
+
+// 수정 시작: 해당 글 내용을 폼에 채우고 '수정 모드'로 전환
+function startEdit(id) {
+  const p = (window._posts || []).find(x => x.id === id);
+  if (!p) return;
+  editingId = id;
+  $("title").value = p.title;
+  $("content").value = p.content || "";
+  $("formLegend").textContent = `글 수정 (#${id})`;
+  $("submitBtn").textContent = "수정 저장 (PUT)";
+  $("cancelBtn").style.display = "";
+  $("title").focus();
+}
+
+function cancelEdit() { resetForm(); }
+
+// 폼을 '작성 모드'로 초기화
+function resetForm() {
+  editingId = null;
+  $("title").value = ""; $("content").value = "";
+  $("formLegend").textContent = "새 글 작성";
+  $("submitBtn").textContent = "등록 (POST)";
+  $("cancelBtn").style.display = "none";
+}
+
+// DELETE /posts/{id} (쿠키로 로그인 확인) → 200/204 / 404
+async function removePost(id) {
+  const res = await fetch("/posts/" + id, opt({ method: "DELETE" }));
+  if (res.status === 200 || res.status === 204) { msg(`삭제됨 #${id} (${res.status})`, true); loadPosts(); }
+  else if (res.status === 401) { msg("로그인이 필요합니다 (401)", false); }
+  else { msg(`삭제 실패 (${res.status})`, false); }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+showWho();
+loadPosts();
+</script>
+</body>
+</html>
